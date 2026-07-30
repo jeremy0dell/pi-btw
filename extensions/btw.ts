@@ -32,7 +32,11 @@ const BTW_ENTRY_TYPE = "btw-thread-entry";
 const BTW_RESET_TYPE = "btw-thread-reset";
 const BTW_MODEL_OVERRIDE_TYPE = "btw-model-override";
 const BTW_THINKING_OVERRIDE_TYPE = "btw-thinking-override";
+const BTW_TOOLS_OVERRIDE_TYPE = "btw-tools-override";
 const BTW_FOCUS_SHORTCUTS = [Key.alt("/"), Key.ctrlAlt("w")] as const;
+
+const BTW_DEFAULT_TOOLS = ["read", "bash", "edit", "write"] as const;
+const BTW_BUILTIN_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls"] as const;
 
 function matchesBtwFocusShortcut(data: string): boolean {
   return BTW_FOCUS_SHORTCUTS.some((shortcut) => matchesKey(data, shortcut));
@@ -54,6 +58,7 @@ const BTW_CONTINUE_THREAD_ASSISTANT_TEXT = "Understood, continuing our side conv
 
 type SessionThinkingLevel = "off" | AiThinkingLevel;
 type BtwThreadMode = "contextual" | "tangent";
+type BtwToolName = (typeof BTW_BUILTIN_TOOLS)[number];
 type SessionModel = NonNullable<ExtensionCommandContext["model"]>;
 /**
  * Loose model reference parsed from `/btw:model <provider> <id> <api>` and persisted to
@@ -93,6 +98,10 @@ type BtwThinkingOverrideDetails =
   | { timestamp: number; action: "set"; thinkingLevel: SessionThinkingLevel }
   | { timestamp: number; action: "clear" };
 
+type BtwToolsOverrideDetails =
+  | { timestamp: number; action: "set"; tools: BtwToolName[] }
+  | { timestamp: number; action: "clear" };
+
 type ResolvedBtwModel = {
   model: SessionModel | null;
   source: "override" | "main" | "none";
@@ -106,6 +115,8 @@ type ResolvedBtwSettings = {
   configuredModelOverride: SessionModel | null;
   thinkingLevel: SessionThinkingLevel;
   thinkingSource: "override" | "main";
+  tools: BtwToolName[];
+  toolsSource: "override" | "default";
   fallbackReason?: string;
 };
 
@@ -254,6 +265,39 @@ function parseBtwThinkingArgs(args: string):
   }
 
   return { action: "set", thinkingLevel: trimmed as SessionThinkingLevel };
+}
+
+function isBtwToolName(value: string): value is BtwToolName {
+  return (BTW_BUILTIN_TOOLS as readonly string[]).includes(value);
+}
+
+function parseBtwToolsArgs(args: string):
+  | { action: "show" }
+  | { action: "clear" }
+  | { action: "set"; tools: BtwToolName[] }
+  | { action: "invalid"; message: string } {
+  const trimmed = args.trim();
+  if (!trimmed) {
+    return { action: "show" };
+  }
+
+  if (trimmed === "clear") {
+    return { action: "clear" };
+  }
+
+  if (trimmed === "none") {
+    return { action: "set", tools: [] };
+  }
+
+  const parsedTools = trimmed.split(",").map((tool) => tool.trim().toLowerCase());
+  const invalidTool = parsedTools.find((tool) => !isBtwToolName(tool));
+  if (invalidTool !== undefined) {
+    const detail = invalidTool ? `Unknown BTW tool: ${invalidTool}.` : "Tool names cannot be empty.";
+    return { action: "invalid", message: `${detail} Available tools: ${BTW_BUILTIN_TOOLS.join(",")}.` };
+  }
+
+  const tools = [...new Set(parsedTools.filter(isBtwToolName))];
+  return { action: "set", tools };
 }
 
 function formatModelRef(model: Pick<SessionModel, "provider" | "id" | "api">): string {
@@ -1317,6 +1361,7 @@ export default function (pi: ExtensionAPI) {
   let pendingMode: BtwThreadMode = "contextual";
   let btwModelOverride: SessionModel | null = null;
   let btwThinkingOverride: SessionThinkingLevel | null = null;
+  let btwToolsOverride: BtwToolName[] | null = null;
   let transcriptState = createEmptyTranscriptState();
   let overlayStatus: string | null = null;
   let overlayDraft = "";
@@ -1523,6 +1568,7 @@ export default function (pi: ExtensionAPI) {
   ): Promise<ResolvedBtwSettings> {
     const resolvedModel = await resolveBtwModel(ctx, notifyOnFallback);
     const thinkingLevel = btwThinkingOverride ?? (pi.getThinkingLevel() as SessionThinkingLevel);
+    const tools = btwToolsOverride ?? [...BTW_DEFAULT_TOOLS];
 
     return {
       model: resolvedModel.model,
@@ -1530,6 +1576,8 @@ export default function (pi: ExtensionAPI) {
       configuredModelOverride: resolvedModel.configuredOverride,
       thinkingLevel,
       thinkingSource: btwThinkingOverride ? "override" : "main",
+      tools,
+      toolsSource: btwToolsOverride === null ? "default" : "override",
       fallbackReason: resolvedModel.fallbackReason,
     };
   }
@@ -1556,6 +1604,11 @@ export default function (pi: ExtensionAPI) {
   function describeResolvedThinking(settings: ResolvedBtwSettings): string {
     const source = settings.thinkingSource === "override" ? "override" : "inherits main thread";
     return `BTW thinking: ${settings.thinkingLevel} (${source}).`;
+  }
+
+  function describeResolvedTools(settings: ResolvedBtwSettings): string {
+    const tools = settings.tools.length > 0 ? settings.tools.join(",") : "none";
+    return `BTW tools: ${tools} (${settings.toolsSource}).`;
   }
 
   async function setBtwModelOverride(ctx: ExtensionCommandContext, nextModel: SessionModel | null): Promise<void> {
@@ -1591,6 +1644,24 @@ export default function (pi: ExtensionAPI) {
     notify(ctx, `${message} ${describeResolvedThinking(settings)}`, "info");
   }
 
+  async function setBtwToolsOverride(ctx: ExtensionCommandContext, nextTools: BtwToolName[] | null): Promise<void> {
+    btwToolsOverride = nextTools;
+    pi.appendEntry<BtwToolsOverrideDetails>(
+      BTW_TOOLS_OVERRIDE_TYPE,
+      nextTools === null
+        ? { action: "clear", timestamp: Date.now() }
+        : { action: "set", timestamp: Date.now(), tools: nextTools },
+    );
+    await disposeBtwSession();
+    const settings = await resolveBtwSettings(ctx);
+    const message =
+      nextTools === null
+        ? `BTW tools override cleared. BTW now uses its default tools: ${settings.tools.join(", ")}.`
+        : `BTW tools set to ${settings.tools.length ? settings.tools.join(", ") : "none"}.`;
+    setOverlayStatus(message, ctx);
+    notify(ctx, message, "info");
+  }
+
   async function createBtwSubSession(ctx: ExtensionCommandContext, mode: BtwThreadMode): Promise<BtwSessionRuntime> {
     const settings = await resolveBtwSettings(ctx, true);
     if (!settings.model) {
@@ -1602,8 +1673,7 @@ export default function (pi: ExtensionAPI) {
       model: settings.model,
       modelRegistry: ctx.modelRegistry as AgentSession["modelRegistry"],
       thinkingLevel: settings.thinkingLevel,
-      // Match pi's default coding-agent toolset (read/bash/edit/write).
-      tools: ["read", "bash", "edit", "write"],
+      tools: settings.tools,
       resourceLoader: createBtwResourceLoader(ctx),
     });
 
@@ -1839,6 +1909,26 @@ export default function (pi: ExtensionAPI) {
       return true;
     }
 
+    if (name === "btw:tools") {
+      const parsed = parseBtwToolsArgs(trimmedArgs);
+      if (parsed.action === "invalid") {
+        setOverlayStatus(parsed.message, ctx);
+        notify(ctx, parsed.message, "error");
+        return true;
+      }
+
+      if (parsed.action === "show") {
+        const settings = await resolveBtwSettings(ctx);
+        const message = describeResolvedTools(settings);
+        setOverlayStatus(message, ctx);
+        notify(ctx, message, "info");
+        return true;
+      }
+
+      await setBtwToolsOverride(ctx, parsed.action === "clear" ? null : parsed.tools);
+      return true;
+    }
+
     if (name === "btw:inject") {
       if (pendingThread.length === 0) {
         notify(ctx, "No BTW thread to inject.", "warning");
@@ -1901,7 +1991,7 @@ export default function (pi: ExtensionAPI) {
 
   function parseOverlayBtwCommand(value: string): { name: string; args: string } | null {
     const trimmed = value.trim();
-    const match = trimmed.match(/^\/(btw:(?:new|tangent|clear|inject|summarize|model|thinking))(?:\s+(.*))?$/);
+    const match = trimmed.match(/^\/(btw:(?:new|tangent|clear|inject|summarize|model|thinking|tools))(?:\s+(.*))?$/);
     if (!match) {
       return null;
     }
@@ -1962,6 +2052,7 @@ export default function (pi: ExtensionAPI) {
     pendingMode = "contextual";
     btwModelOverride = null;
     btwThinkingOverride = null;
+    btwToolsOverride = null;
     transcriptState = createEmptyTranscriptState();
     overlayDraft = "";
     lastUiContext = ctx;
@@ -1994,6 +2085,20 @@ export default function (pi: ExtensionAPI) {
             : details?.action === "clear"
               ? null
               : btwThinkingOverride;
+      }
+
+      if (isCustomEntry(branch[i], BTW_TOOLS_OVERRIDE_TYPE)) {
+        const details = (branch[i] as unknown as { data?: BtwToolsOverrideDetails }).data;
+        if (
+          details?.action === "set" &&
+          Array.isArray(details.tools) &&
+          details.tools.every(isBtwToolName) &&
+          new Set(details.tools).size === details.tools.length
+        ) {
+          btwToolsOverride = [...details.tools];
+        } else if (details?.action === "clear") {
+          btwToolsOverride = null;
+        }
       }
 
       if (isCustomEntry(branch[i], BTW_RESET_TYPE)) {
@@ -2304,6 +2409,13 @@ export default function (pi: ExtensionAPI) {
     description: "Show, set, or clear the BTW-only thinking override.",
     handler: async (args, ctx) => {
       await dispatchBtwCommand("btw:thinking", args, ctx);
+    },
+  });
+
+  pi.registerCommand("btw:tools", {
+    description: "Show or set the BTW sub-session tool access.",
+    handler: async (args, ctx) => {
+      await dispatchBtwCommand("btw:tools", args, ctx);
     },
   });
 }
