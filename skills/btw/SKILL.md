@@ -29,6 +29,7 @@ Use these commands in your guidance to the user:
 /btw:clear
 /btw:model [<provider> <model> <api> | clear]
 /btw:thinking [<level> | clear]
+/btw:tools [clear | none | <tool,...>]
 /btw:inject [instructions]
 /btw:summarize [instructions]
 ```
@@ -118,6 +119,16 @@ Recommend:
 
 Use these when the main thread should keep its current model or thinking level, but BTW should run with a different cost/speed profile.
 
+### To restrict BTW tool access
+
+Recommend:
+
+```text
+/btw:tools read,grep,find,ls
+```
+
+Use `read,grep,find,ls` for repository exploration without shell or file-mutation tools, and `none` for a purely conversational side session.
+
 ## Recommendation rules
 
 - Prefer `/btw` over normal chat when the user explicitly wants a side conversation.
@@ -127,6 +138,8 @@ Use these when the main thread should keep its current model or thinking level, 
 - Suggest `/btw:new` before starting a totally unrelated side topic when main-session context is still useful.
 - Suggest `/btw:clear` when the widget/thread should be dismissed.
 - Suggest `/btw:model` or `/btw:thinking` when the user wants BTW to be cheaper, faster, or less deliberative than the main thread.
+- Suggest `/btw:tools read,grep,find,ls` when the user wants repository exploration without shell or file-mutation tools.
+- Suggest `/btw:tools none` when the user wants a purely conversational side session.
 
 ## Response style
 
@@ -167,4 +180,10 @@ When helping the user use BTW:
 ```text
 /btw:model openai gpt-5-mini openai-responses
 /btw:thinking low
+```
+
+### Example: restrict BTW to repository exploration
+
+```text
+/btw:tools read,grep,find,ls
 ```

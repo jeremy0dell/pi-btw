@@ -722,6 +722,85 @@ describe("btw runtime behavior", () => {
     expect(subSession.prompt).toHaveBeenCalledWith("first question", { source: "extension" });
   });
 
+  it("supports clear, none, and explicit BTW tool settings", async () => {
+    const cases = [
+      { setting: "none", expected: [] },
+      { setting: "READ, grep,read, Find,ls", expected: ["read", "grep", "find", "ls"] },
+      { setting: "ls, read", expected: ["ls", "read"] },
+      { setting: "clear", expected: ["read", "bash", "edit", "write"] },
+    ];
+
+    for (const testCase of cases) {
+      const harness = createHarness();
+      await harness.runSessionStart();
+      await harness.command("btw:tools", testCase.setting);
+      await harness.command("btw", "first question");
+
+      expect(createAgentSessionMock.mock.calls.at(-1)?.[0].tools).toEqual(testCase.expected);
+    }
+  });
+
+  it("reports the effective BTW tools and persists valid overrides", async () => {
+    const harness = createHarness();
+
+    await harness.runSessionStart();
+    await harness.command("btw:tools");
+    expect(harness.notifications.at(-1)).toEqual({
+      message: "BTW tools: read,bash,edit,write (default).",
+      type: "info",
+    });
+
+    await harness.command("btw:tools", "none");
+    expect(getCustomEntries(harness.entries, "btw-tools-override").at(-1)?.data).toMatchObject({
+      action: "set",
+      tools: [],
+    });
+    await harness.command("btw:tools");
+    expect(harness.notifications.at(-1)).toEqual({ message: "BTW tools: none (override).", type: "info" });
+
+    await harness.command("btw:tools", "clear");
+    expect(getCustomEntries(harness.entries, "btw-tools-override").at(-1)?.data).toMatchObject({ action: "clear" });
+    expect(harness.notifications.at(-1)).toEqual({
+      message: "BTW tools override cleared. BTW now uses its default tools: read, bash, edit, write.",
+      type: "info",
+    });
+  });
+
+  it("rejects invalid BTW tool lists without changing or disposing the active sub-session", async () => {
+    const harness = createHarness();
+
+    await harness.runSessionStart();
+    await harness.command("btw", "first question");
+    const activeSession = subSessionRecords[0].session;
+
+    for (const setting of ["read,rm", "read,,ls"]) {
+      await harness.command("btw:tools", setting);
+      expect(harness.notifications.at(-1)?.type).toBe("error");
+    }
+
+    expect(getCustomEntries(harness.entries, "btw-tools-override")).toHaveLength(0);
+    expect(activeSession.abort).not.toHaveBeenCalled();
+    expect(activeSession.dispose).not.toHaveBeenCalled();
+  });
+
+  it("disposes the active session on a tool change and preserves the hidden thread", async () => {
+    const harness = createHarness();
+
+    await harness.runSessionStart();
+    await harness.command("btw", "first question");
+    const firstSession = subSessionRecords[0].session;
+
+    await harness.command("btw:tools", "read,grep,find,ls");
+    expect(firstSession.abort).toHaveBeenCalledTimes(1);
+    expect(firstSession.dispose).toHaveBeenCalledTimes(1);
+    expect(getCustomEntries(harness.entries, "btw-thread-entry")).toHaveLength(1);
+
+    await harness.command("btw", "second question");
+    expect(createAgentSessionMock.mock.calls[1][0].tools).toEqual(["read", "grep", "find", "ls"]);
+    const seedTexts = subSessionRecords[1].seedMessages.map((message) => (message.content[0] as any)?.text ?? "");
+    expect(seedTexts).toContain("first question");
+  });
+
   it("uses BTW-specific model and thinking overrides for BTW prompts", async () => {
     const harness = createHarness();
     harness.setMainThinkingLevel("high");
@@ -794,6 +873,11 @@ describe("btw runtime behavior", () => {
       },
       {
         type: "custom",
+        customType: "btw-tools-override",
+        data: { action: "set", tools: ["read", "grep", "find", "ls"], timestamp: 3 },
+      },
+      {
+        type: "custom",
         customType: "btw-thread-entry",
         data: {
           question: "saved question",
@@ -803,7 +887,7 @@ describe("btw runtime behavior", () => {
           model: "saved-model",
           api: "saved-api",
           thinkingLevel: "low",
-          timestamp: 3,
+          timestamp: 4,
         },
       },
     ]);
@@ -818,10 +902,31 @@ describe("btw runtime behavior", () => {
     const options = createAgentSessionMock.mock.calls[0][0];
     expect(options.model).toEqual({ provider: "saved-provider", id: "saved-model", api: "saved-api" });
     expect(options.thinkingLevel).toBe("low");
+    expect(options.tools).toEqual(["read", "grep", "find", "ls"]);
 
     const seedTexts = subSessionRecords[0].seedMessages.map((message) => (message.content[0] as any)?.text ?? "");
     expect(seedTexts).toContain("saved question");
     expect(seedTexts).toContain("saved answer");
+  });
+
+  it("ignores malformed persisted BTW tool overrides", async () => {
+    const harness = createHarness([
+      {
+        type: "custom",
+        customType: "btw-tools-override",
+        data: { action: "set", tools: ["read", "rm"], timestamp: 1 },
+      },
+      {
+        type: "custom",
+        customType: "btw-tools-override",
+        data: { action: "set", tools: ["read", "read"], timestamp: 2 },
+      },
+    ]);
+
+    await harness.runSessionStart();
+    await harness.command("btw", "first question");
+
+    expect(createAgentSessionMock.mock.calls[0][0].tools).toEqual(["read", "bash", "edit", "write"]);
   });
 
   it("reports inherited and overridden BTW settings from the read-only commands", async () => {
@@ -1988,6 +2093,25 @@ describe("btw runtime behavior", () => {
     expect(transcript).toContain("default:tangent start");
     expect(transcript).not.toContain("You  contextual start");
     expect(overlay['modeText'].text).toContain("BTW tangent");
+  });
+
+  it("handles /btw:tools inside the modal instead of routing it to the sub-session", async () => {
+    const harness = createHarness();
+
+    await harness.runSessionStart();
+    await harness.command("btw", "first question");
+
+    const overlay = harness.latestOverlayComponent();
+    const firstSession = subSessionRecords[0].session;
+    overlay.input.onSubmit?.("/btw:tools read,grep,find,ls");
+    await flushAsyncWork();
+
+    expect(firstSession.abort).toHaveBeenCalledTimes(1);
+    expect(getCustomEntries(harness.entries, "btw-tools-override").at(-1)?.data).toMatchObject({
+      action: "set",
+      tools: ["read", "grep", "find", "ls"],
+    });
+    expect(firstSession.prompt).toHaveBeenCalledTimes(1);
   });
 
   it("in-modal /btw:inject reuses command semantics by handing off to the main session and dismissing the overlay", async () => {
